@@ -37,11 +37,48 @@ def params_to_codegen_notes(params: LensParameterSet) -> str:
     input dictionaries land as ``LensParameterSet`` fixtures and flow through
     here unchanged.
     """
-    return (
+    notes = (
         "Use EXACTLY this validated lenstronomy 1.9.2 parameter set — do not "
         "re-derive or alter any value:\n"
         + params.model_dump_json(indent=2, exclude_none=True)
     )
+    return notes + _noise_step(params)
+
+
+def _noise_step(params: LensParameterSet) -> str:
+    """The noise step that puts the validated noise into the saved image.
+
+    ``ImageModel.image()`` is noise-free, and the ``exposure_time``/``background_rms``
+    given to ``data_configure_simple`` add no noise. The validator's SNR estimate
+    assumes DeepLenseSim's recipe (``deeplense/lens.py`` ``simple_sim``), so the
+    notes spell it out with the validated values. A noiseless set gets no step.
+    """
+    exp_time = params.kwargs_data.exposure_time
+    sigma_bkd = params.kwargs_data.background_rms
+    if exp_time is None and sigma_bkd is None:
+        return ""
+    lines = [
+        "",
+        "",
+        "image_model.image(...) is noise-free, and data_configure_simple's "
+        "exposure_time/background_rms add no noise. After rendering `image`, apply "
+        "exactly this noise step before saving it:",
+        "    import numpy as np",
+        "    import lenstronomy.Util.image_util as image_util",
+    ]
+    if exp_time is not None:
+        lines.append(f"    poisson = image_util.add_poisson(image, exp_time={exp_time!r})")
+    if sigma_bkd is not None:
+        lines.append(f"    bkg = image_util.add_background(image, sigma_bkd={sigma_bkd!r})")
+    if exp_time is not None and sigma_bkd is not None:
+        lines.append(
+            f"    image = np.random.poisson(({exp_time!r} * (image + poisson + bkg)).clip(min=0))"
+        )
+    elif exp_time is not None:
+        lines.append(f"    image = np.random.poisson(({exp_time!r} * (image + poisson)).clip(min=0))")
+    else:
+        lines.append("    image = image + bkg")
+    return "\n".join(lines)
 
 
 class TwoStageSimulationAgent:

@@ -67,8 +67,22 @@ def render_offline_program(params: dict) -> str:
         "pixel_size=deltaPix)",
         "rng = np.random.default_rng(0)",
         "image = np.abs(rng.normal(size=(numPix, numPix))) + 1.0",
-        "np.save(os.environ['DLENS_OUTPUT'], image)",
     ]
+    # The noise step the codegen notes ask for (stubbed: lenstronomy is not
+    # imported), so the AST check can verify the validated noise values.
+    if data.get("exposure_time") is not None:
+        lines += [
+            "def add_poisson(image, exp_time):",
+            "    return np.zeros_like(image)",
+            f"image = image + add_poisson(image, exp_time={data['exposure_time']})",
+        ]
+    if data.get("background_rms") is not None:
+        lines += [
+            "def add_background(image, sigma_bkd):",
+            "    return np.zeros_like(image)",
+            f"image = image + add_background(image, sigma_bkd={data['background_rms']})",
+        ]
+    lines.append("np.save(os.environ['DLENS_OUTPUT'], image)")
     return "\n".join(lines) + "\n"
 
 

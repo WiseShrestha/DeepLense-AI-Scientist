@@ -441,3 +441,15 @@ def test_required_keys_are_all_named_in_the_extraction_prompt():
     for name, required in REQUIRED_PARAMS.items():
         assert set(required) <= prompted[name], name
         assert set(required) <= set(PROFILE_PARAMS[name]), name
+
+
+def test_codegen_notes_spell_out_the_noise_step():
+    # The validated noise reaches the image only if the script applies it (#96).
+    notes = params_to_codegen_notes(LensParameterSet.model_validate(GOOD_PARAMS))
+    assert "image_util.add_poisson(image, exp_time=5400.0)" in notes
+    assert "image_util.add_background(image, sigma_bkd=0.01)" in notes
+    assert "noise-free" in notes
+
+    noiseless = copy.deepcopy(GOOD_PARAMS)
+    noiseless["kwargs_data"] = {**noiseless["kwargs_data"], "exposure_time": None, "background_rms": None}
+    assert "add_poisson" not in params_to_codegen_notes(LensParameterSet.model_validate(noiseless))

@@ -84,6 +84,7 @@ def test_resolution_through_names_and_expressions():
         "kwargs_source = [{'amp': 12.0, 'R_sersic': 0.3, 'n_sersic': 1.5, "
         "'e1': 0.1, 'e2': -0.0, 'center_x': 0.05, 'center_y': 0.05}]\n"
         "psf_class = PSF(psf_type='GAUSSIAN', fwhm=0.15, pixel_size=deltaPix)\n"
+        "image = image + add_poisson(image, t_exp) + add_background(image, sigma_bkd=1e-2)\n"
     )
     comp = compare_code_to_params(program, _PARAMS)
     assert comp.passed, comp.messages
@@ -106,6 +107,8 @@ def test_resolution_through_dict_subscripts():
         "kwargs_source = [{'amp': 12.0, 'R_sersic': 0.3, 'n_sersic': 1.5, "
         "'e1': 0.1, 'e2': -0.0, 'center_x': 0.05, 'center_y': 0.05}]\n"
         "psf_class = PSF(psf_type='GAUSSIAN', fwhm=cfg['fwhm'], pixel_size=deltaPix)\n"
+        "image = image + add_poisson(image, exp_time=cfg['exposure_time'])\n"
+        "image = image + add_background(image, sigma_bkd=cfg['background_rms'])\n"
     )
     comp = compare_code_to_params(program, _PARAMS)
     assert comp.passed, comp.messages
@@ -211,7 +214,7 @@ def test_the_kwargs_passed_to_image_are_the_ones_checked():
 
 # The shape the codegen cheat-sheet asks for: every value reaches lenstronomy
 # through the calls that build and render the image.
-_IMAGE_MODEL_PROGRAM = """\
+_NOISELESS_RENDER = """\
 import sys
 import lenstronomy.Util.simulation_util as sim_util
 from lenstronomy.Data.imaging_data import ImageData
@@ -236,6 +239,18 @@ image_model = ImageModel(data_class, psf_class,
                          kwargs_numerics={'supersampling_factor': 1})
 image = image_model.image(kwargs_lens=kwargs_lens, kwargs_source=kwargs_source)
 """
+# ImageModel.image() is noise-free, and data_configure_simple's exposure_time and
+# background_rms add no noise either: they only set ImageData's noise model. The
+# validated values reach the image only through this step (DeepLenseSim's recipe),
+# so that is where they are verified (#96).
+_NOISE_STEP = """\
+import numpy as np
+import lenstronomy.Util.image_util as image_util
+poisson = image_util.add_poisson(image, exp_time=5400.0)
+bkg = image_util.add_background(image, sigma_bkd=0.01)
+image = np.random.poisson((5400.0 * (image + poisson + bkg)).clip(min=0))
+"""
+_IMAGE_MODEL_PROGRAM = _NOISELESS_RENDER + _NOISE_STEP
 _LENS = "kwargs_lens = [{'theta_E': 1.0"
 _WRONG_LENS = "kwargs_lens = [{'theta_E': 2.5, 'e1': 0.1, 'e2': 0.0, 'center_x': 0.0, 'center_y': 0.0}]\n"
 
@@ -391,3 +406,44 @@ def test_psf_type_and_pixel_size_are_compared():
         comp = compare_code_to_params(_IMAGE_MODEL_PROGRAM.replace(psf, changed), _PARAMS)
         assert _diverged(comp) == {field: actual}, changed
 
+
+
+# --- applied noise (#96) -------------------------------------------------------
+
+
+def test_a_noiseless_render_does_not_verify_the_noise_parameters():
+    # The cheat-sheet's render alone saves a noise-free image.
+    comp = compare_code_to_params(_NOISELESS_RENDER, _PARAMS)
+    assert not comp.passed
+    assert {"noise.exp_time", "noise.sigma_bkd"} <= set(comp.missing)
+    assert any("add_poisson" in m and "noise-free" in m for m in comp.messages)
+
+
+def test_the_noise_step_is_verified():
+    comp = compare_code_to_params(_IMAGE_MODEL_PROGRAM, _PARAMS)
+    assert comp.passed, comp.messages
+    assert {"noise.exp_time", "noise.sigma_bkd"} <= set(comp.matched)
+
+    # Noise added with other values than the validated ones does not pass.
+    other = _IMAGE_MODEL_PROGRAM.replace("exp_time=5400.0", "exp_time=15.0").replace("sigma_bkd=0.01", "sigma_bkd=0.5")
+    assert _diverged(compare_code_to_params(other, _PARAMS)) == {"noise.exp_time": 15.0, "noise.sigma_bkd": 0.5}
+
+    # Positional arguments and names are followed like everywhere else.
+    positional = _IMAGE_MODEL_PROGRAM.replace("add_poisson(image, exp_time=5400.0)", "add_poisson(image, t_exp)").replace(
+        "import numpy as np\n", "import numpy as np\nt_exp = 5400.0\n")
+    assert compare_code_to_params(positional, _PARAMS).passed
+
+
+def test_noise_that_differs_between_calls_is_unresolved():
+    twice = _IMAGE_MODEL_PROGRAM + "extra = image_util.add_poisson(image, exp_time=100.0)\n"
+    assert "noise.exp_time" in compare_code_to_params(twice, _PARAMS).unresolved
+
+
+def test_a_noiseless_parameter_set_must_stay_noiseless():
+    noiseless = copy.deepcopy(GOOD_PARAMS)
+    noiseless["kwargs_data"] = {**noiseless["kwargs_data"], "exposure_time": None, "background_rms": None}
+    params = LensParameterSet.model_validate(noiseless)
+    program = _NOISELESS_RENDER.replace(", exposure_time=5400.0, background_rms=0.01", "")
+    assert compare_code_to_params(program, params).passed
+    assert _diverged(compare_code_to_params(program + _NOISE_STEP, params)) == {
+        "noise.exp_time": 5400.0, "noise.sigma_bkd": 0.01}

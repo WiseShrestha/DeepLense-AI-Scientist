@@ -48,6 +48,13 @@ Where each field is looked for:
 * PSF ``psf_type``/``fwhm``/``pixel_size``: the ``PSF(...)`` passed to that
   ``ImageModel``, under the same rules. lenstronomy's default ``psf_type`` is
   ``'NONE'``, so leaving it out counts as ``'NONE'``.
+* ``noise.exp_time``/``noise.sigma_bkd``: the ``exp_time`` of
+  ``image_util.add_poisson(...)`` and the ``sigma_bkd`` of
+  ``image_util.add_background(...)``, positional or by keyword (UNRESOLVED if
+  several calls disagree). ``ImageModel.image()`` is noise-free, and the
+  ``exposure_time``/``background_rms`` given to ``data_configure_simple`` only set
+  ImageData's noise model, so the validated noise reaches the image only through
+  this step (DeepLenseSim's recipe). A noiseless parameter set must add none.
 """
 
 from __future__ import annotations
@@ -73,8 +80,12 @@ _PARAMETERS = {
     "ImageModel": ("data_class", "psf_class", "lens_model_class", "source_model_class"),
     "data_configure_simple": ("numPix", "deltaPix", "exposure_time", "background_rms"),
     "image": ("kwargs_lens", "kwargs_source"),
+    "add_poisson": ("image", "exp_time"),
+    "add_background": ("image", "sigma_bkd"),
 }
 _PSF_DEFAULT_TYPE = "NONE"
+# The lenstronomy image_util calls that add noise, and the argument that sets it.
+_NOISE_CALLS = {"add_poisson": "exp_time", "add_background": "sigma_bkd"}
 # The calls whose results the check follows through names.
 _BUILDERS = ("LensModel", "LightModel", "PSF", "ImageModel", "ImageData", "data_configure_simple")
 
@@ -120,6 +131,8 @@ class _Extracted:
         self.psf_type: Any = _MISSING
         self.psf_fwhm: Any = _MISSING
         self.psf_pixel_size: Any = _MISSING
+        self.noise_exp_time: Any = _MISSING
+        self.noise_sigma_bkd: Any = _MISSING
 
 
 def _resolve(node: ast.AST, symbols: dict[str, Any]) -> Any:
@@ -519,6 +532,11 @@ class _Walker:
             found["rendered"] = {"kwargs_lens": args.get("kwargs_lens", _MISSING),
                                  "kwargs_source": args.get("kwargs_source", _MISSING),
                                  "image_model": _resolve(call.func.value, state.symbols)}
+        elif name in _NOISE_CALLS:
+            key, arg = f"noise:{name}", _NOISE_CALLS[name]
+            value = _arguments(call, state.symbols, _PARAMETERS[name]).get(arg, _MISSING)
+            previous = found.get(key, ())
+            found[key] = UNRESOLVED if previous == UNRESOLVED else previous + (value,)
         if _is_exit_call(call):
             self.program_exits.append(state.copy())
             return True
@@ -661,7 +679,25 @@ def extract_lenstronomy_inputs(code: str) -> _Extracted:
         else:
             value = UNRESOLVED
         setattr(found, attr, value)
+
+    for attr, name in (("noise_exp_time", "add_poisson"), ("noise_sigma_bkd", "add_background")):
+        calls = f.get(f"noise:{name}")
+        setattr(found, attr, _MISSING if calls is None else _only(calls))
     return found
+
+
+_NOISE_HINTS = {
+    "noise.exp_time": (
+        "no image_util.add_poisson(image, exp_time=...) call applies the validated "
+        "exposure_time. ImageModel.image() is noise-free, and data_configure_simple's "
+        "exposure_time adds no noise: apply the noise step from the notes."
+    ),
+    "noise.sigma_bkd": (
+        "no image_util.add_background(image, sigma_bkd=...) call applies the validated "
+        "background_rms. ImageModel.image() is noise-free, and data_configure_simple's "
+        "background_rms adds no noise: apply the noise step from the notes."
+    ),
+}
 
 
 def _numbers_match(expected: float, actual: Any) -> bool:
@@ -749,13 +785,33 @@ def compare_code_to_params(code: str, params: LensParameterSet) -> CodeParamComp
         if expected is not None:
             record(field, expected, actual)
 
+    # The noise the script applies (see the module docstring): the validated values
+    # must be applied, and a noiseless parameter set must stay noiseless.
+    for field, expected, actual in (("noise.exp_time", data.exposure_time, found.noise_exp_time),
+                                    ("noise.sigma_bkd", data.background_rms, found.noise_sigma_bkd)):
+        if expected is not None:
+            record(field, expected, actual)
+        elif actual == UNRESOLVED:
+            unresolved.append(field)
+        elif actual is not _MISSING:
+            diverged.append(FieldComparison(field=field, expected=None, actual=actual))
+
     messages: list[str] = []
     for d in diverged:
+        if d.field.startswith("noise.") and d.expected is None:
+            messages.append(
+                f"{d.field}: the validated parameter set is noiseless, but the script adds "
+                f"noise ({d.actual!r}) — remove the noise step."
+            )
+            continue
         messages.append(
             f"{d.field}: script uses {d.actual!r} but the validated value is "
             f"{d.expected!r} — use the validated value exactly."
         )
     for f in missing:
+        if f in _NOISE_HINTS:
+            messages.append(f"{f}: {_NOISE_HINTS[f]}")
+            continue
         messages.append(
             f"{f}: not found in the script — write it explicitly (raw lenstronomy "
             "with the validated values, not a wrapper that hides them)."
